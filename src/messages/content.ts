@@ -12,18 +12,22 @@ import { cloneMessage } from './cache';
 /**
  * Whether {@link formatContentStrings} will flatten this message's content:
  * a human/ai/system message whose content is an array of text-only blocks.
+ * Pass `content` to judge replacement content before cloning the message.
  */
-export const isLegacyConvertible = (message: BaseMessage): boolean => {
+export const isLegacyConvertible = (
+  message: BaseMessage,
+  content: BaseMessage['content'] | MessageContentComplex[] = message.content
+): boolean => {
   const messageType = message.getType();
   const isValidMessage =
     messageType === 'human' || messageType === 'ai' || messageType === 'system';
   if (!isValidMessage) {
     return false;
   }
-  if (!Array.isArray(message.content)) {
+  if (!Array.isArray(content)) {
     return false;
   }
-  return message.content.every((block) => block.type === ContentTypes.TEXT);
+  return content.every((block) => block.type === ContentTypes.TEXT);
 };
 
 /** Joins the text of {@link isLegacyConvertible} content blocks into the exact

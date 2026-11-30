@@ -1,4 +1,5 @@
 import type { ProviderTextProtection } from '@/protection/providerText';
+import type { ToolResultProtection } from '@/protection/toolResult';
 import type { AttachmentResolver } from './attachments';
 // src/types/graph.ts
 import type {
@@ -411,6 +412,8 @@ export type ModelEndData =
 export type GraphTools = GenericTool[] | BindToolsInput[] | GoogleAIToolType[];
 export type StandardGraphInput = {
   providerTextProtection?: ProviderTextProtection;
+  /** Host inspection of selected tools' result text, for every graph of the run. */
+  toolResultProtection?: ToolResultProtection;
   /** Resolves attachments that messages carry by reference; see {@link AttachmentResolver}. */
   resolveAttachment?: AttachmentResolver;
   runId?: string;
@@ -1040,6 +1043,14 @@ interface AgentInputFields {
   reasoningKey?: 'reasoning_content' | 'reasoning';
   /** Format content blocks as strings (for legacy compatibility i.e. Ollama/Azure Serverless) */
   useLegacyContent?: boolean;
+  /**
+   * Whether this agent's model reads image input. `false` replaces every
+   * image in the agent's provider requests (its own calls, fallbacks and
+   * summarization) with a short text marker, so a text-only model in a
+   * multi-agent run never receives images the other agents can read. Unset
+   * sends images unchanged.
+   */
+  vision?: boolean;
   /**
    * Tool definitions for all tools, including deferred and programmatic.
    * Used for tool search and programmatic tool calling.
