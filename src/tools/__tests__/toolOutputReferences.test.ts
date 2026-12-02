@@ -1,6 +1,8 @@
 import { describe, it, expect } from '@jest/globals';
+import { HumanMessage, ToolMessage } from '@langchain/core/messages';
 import {
   ToolOutputReferenceRegistry,
+  nextReferenceTurn,
   annotateToolOutputWithReference,
   buildReferenceKey,
   buildReferencePrefix,
@@ -10,21 +12,30 @@ import {
 
 describe('ToolOutputReferenceRegistry', () => {
   describe('resumeBatch', () => {
-    it.each([0, 5])('keeps shared state and applies current limits to frozen inputs (turns=%s)', (turns) => {
-      const registry = new ToolOutputReferenceRegistry({ maxOutputSize: 4, maxTotalSize: 8 });
-      registry.set('r', 'tool0turn4', 'live');
-      for (let i = 0; i < turns; i++) registry.nextTurn('r');
-      const snapshot = registry.resumeBatch('r', {
-        entries: [{ key: 'tool0turn0', value: 'historical-long-value' }],
-        turnCounter: 1, warnedNonStringTools: [],
-      });
-      const value = snapshot.resolve('{{tool0turn0}}').resolved;
-      expect(value.length).toBeLessThanOrEqual(4);
-      expect(snapshot.resolve('{{tool0turn4}}').unresolved).toEqual(['tool0turn4']);
-      expect(registry.get('r', 'tool0turn4')).toBe('live');
-      expect(registry.get('r', 'tool0turn0')).toBeUndefined();
-      expect(registry.nextTurn('r')).toBe(Math.max(turns, 2));
-    });
+    it.each([0, 5])(
+      'keeps shared state and applies current limits to frozen inputs (turns=%s)',
+      (turns) => {
+        const registry = new ToolOutputReferenceRegistry({
+          maxOutputSize: 4,
+          maxTotalSize: 8,
+        });
+        registry.set('r', 'tool0turn4', 'live');
+        for (let i = 0; i < turns; i++) registry.nextTurn('r');
+        const snapshot = registry.resumeBatch('r', {
+          entries: [{ key: 'tool0turn0', value: 'historical-long-value' }],
+          turnCounter: 1,
+          warnedNonStringTools: [],
+        });
+        const value = snapshot.resolve('{{tool0turn0}}').resolved;
+        expect(value.length).toBeLessThanOrEqual(4);
+        expect(snapshot.resolve('{{tool0turn4}}').unresolved).toEqual([
+          'tool0turn4',
+        ]);
+        expect(registry.get('r', 'tool0turn4')).toBe('live');
+        expect(registry.get('r', 'tool0turn0')).toBeUndefined();
+        expect(registry.nextTurn('r')).toBe(Math.max(turns, 2));
+      }
+    );
   });
 
   describe('buildReferenceKey', () => {
@@ -529,5 +540,34 @@ describe('ToolOutputReferenceRegistry', () => {
     it('is non-global so callers cannot trip on stale lastIndex', () => {
       expect(TOOL_OUTPUT_REF_PATTERN.flags).not.toContain('g');
     });
+  });
+});
+
+describe('turn counter continuity across runs', () => {
+  const toolMsg = (key?: string): ToolMessage =>
+    new ToolMessage({
+      content: 'x',
+      tool_call_id: 'id',
+      additional_kwargs: key == null ? {} : { _refKey: key },
+    });
+
+  it('nextReferenceTurn is one past the highest restored turn', () => {
+    const history = [
+      new HumanMessage('hi'),
+      toolMsg('tool0turn0'),
+      toolMsg('tool3turn4'),
+      toolMsg(),
+      toolMsg('garbage'),
+    ];
+    expect(nextReferenceTurn(history)).toBe(5);
+    expect(nextReferenceTurn([new HumanMessage('hi')])).toBe(0);
+  });
+
+  it('seedTurn raises but never lowers the counter', () => {
+    const registry = new ToolOutputReferenceRegistry();
+    registry.seedTurn('r', 3);
+    expect(registry.nextTurn('r')).toBe(3);
+    registry.seedTurn('r', 1);
+    expect(registry.nextTurn('r')).toBe(4);
   });
 });
