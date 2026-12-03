@@ -1392,18 +1392,26 @@ export class AgentContext {
             )
           )
           : 1;
+        const stablePoints = stableInstructions !== '' ? 1 : 0;
+        const markers = countMarkedBlocks(
+          body,
+          bedrockCache ? 'cachePoint' : 'cache_control'
+        );
         const room =
-          MAX_PROMPT_CACHE_BREAKPOINTS -
-          toolPoints -
-          (stableInstructions !== '' ? 1 : 0) -
-          countMarkedBlocks(
-            body,
-            bedrockCache ? 'cachePoint' : 'cache_control'
-          );
+          MAX_PROMPT_CACHE_BREAKPOINTS - toolPoints - stablePoints - markers;
         const system = room >= 1 ? systemMessage : buildSystem(false);
-        /** A system message in the history can carry its own checkpoint beside the Graph's two. */
-        if (bedrockCache && room < 0) {
-          body = dropEarliestCachePoints(body, -room);
+        /**
+         * A system message in the history can carry its own checkpoint beside the Graph's two. The
+         * tools' point gives way to the stable one before a message point does (`yieldToolCachePoint`):
+         * the stable point's prefix reads the tools back too.
+         */
+        const excess =
+          stablePoints +
+          markers -
+          MAX_PROMPT_CACHE_BREAKPOINTS +
+          (stablePoints > 0 ? 0 : toolPoints);
+        if (bedrockCache && excess > 0) {
+          body = dropEarliestCachePoints(body, excess);
         }
         return system ? [system, ...body] : body;
       })
@@ -1480,16 +1488,41 @@ export class AgentContext {
       const options = {
         excludeToolTurns: isNovaModelId(this.getBedrockModel()),
       };
-      return [
-        ...stripBedrockCacheControl(stablePrefix.slice(0, 1)),
-        ...addBedrockTailWithinWindow(
-          stablePrefix.slice(1),
+      /**
+       * The previous turn's moved tail sat before its question, so the prefix it cached ends
+       * where its history ended. Marking that point again reads it back exactly: Nova has no
+       * lookback, and Claude's reaches only 20 blocks behind the newer point.
+       */
+      const split = this.getPromptCacheDynamicTailIndex(
+        stablePrefix,
+        undefined
+      );
+      const anchored = split > 1 && split < stablePrefix.length;
+      const body = [...stripBedrockCacheControl(stablePrefix.slice(0, 1))];
+      const append = (messages: BaseMessage[]): void => {
+        for (const message of messages) {
+          body.push(message);
+        }
+      };
+      append(
+        addBedrockTailWithinWindow(
+          stablePrefix.slice(1, anchored ? split : undefined),
           bedrockTtl,
           options
-        ),
-        ...tail,
-        ...addBedrockTailCacheControl(trailingMessages, bedrockTtl, options),
-      ];
+        )
+      );
+      if (anchored) {
+        append(
+          addBedrockTailCacheControl(
+            stablePrefix.slice(split),
+            bedrockTtl,
+            options
+          )
+        );
+      }
+      append(tail);
+      append(addBedrockTailCacheControl(trailingMessages, bedrockTtl, options));
+      return body;
     }
     const ttl = this.getPromptCacheTtl(promptCacheProvider);
     const cacheablePrefix = this.addStablePromptCacheMarkers(stablePrefix, ttl);
