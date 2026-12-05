@@ -65,8 +65,59 @@ describe('encodingForModel', () => {
 });
 
 describe('createTokenCounter with different encodings', () => {
+  it.each(['o200k_base', 'claude'] as const)(
+    'counts configured special markers as ordinary text with %s',
+    async (encoding) => {
+      const data =
+        encoding === 'claude'
+          ? claudeEncoding
+          : await import('ai-tokenizer/encoding/o200k_base');
+      const tokenizer = new Tokenizer(data);
+      const counter = await createTokenCounter(encoding);
+      const markers = Object.keys(data.special_tokens);
+      expect(markers.length).toBeGreaterThan(0);
+      for (const marker of markers) {
+        const message = new HumanMessage(`before ${marker} after`);
+        const measured = getTokenCountForMessage(
+          message,
+          (text) => tokenizer.encode(text, [], []).length,
+          encoding
+        );
+        expect(counter(message)).toBe(
+          encoding === 'claude' ? Math.ceil(measured * 1.1) : measured
+        );
+      }
+    }
+  );
+
   beforeEach(() => {
     TokenEncoderManager.reset();
+  });
+
+  it('estimates encoder failures and reports them once without the input', async () => {
+    const counter = await createTokenCounter('o200k_base');
+    const warn = jest
+      .spyOn(process, 'emitWarning')
+      .mockImplementation(() => undefined);
+    const encode = jest
+      .spyOn(Tokenizer.prototype, 'encode')
+      .mockImplementation(() => {
+        throw new Error('private encoder input');
+      });
+    try {
+      const message = new HumanMessage('example conversation text');
+      const expected = getTokenCountForMessage(message, (text) =>
+        Buffer.byteLength(text, 'utf8')
+      );
+      expect(counter(message)).toBe(expected);
+      expect(counter(message)).toBe(expected);
+      expect(warn.mock.calls).toEqual([
+        ['[Tokenizer] Using a byte-count estimate for o200k_base'],
+      ]);
+    } finally {
+      warn.mockRestore();
+      encode.mockRestore();
+    }
   });
 
   test('claude encoding produces valid token counts', async () => {

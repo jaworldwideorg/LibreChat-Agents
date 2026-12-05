@@ -161,6 +161,60 @@ describe('createContextPressureMeter', () => {
     expect(tokenCounter).not.toHaveBeenCalled();
   });
 
+  it('reuses indexed provider history without counting replaced canonical messages', () => {
+    const canonical = Array.from(
+      { length: 240 },
+      (_, i) => new HumanMessage({ id: String(i), content: 'original history' })
+    );
+    const projection = canonical.map(
+      (message, i) =>
+        new HumanMessage({ id: message.id, content: `projected ${i}` })
+    );
+    const retained = projection.slice(40);
+    const tokenCounter = jest.fn(contentLength);
+    const params = {
+      tokenCounter,
+      retainedMessages: retained,
+      indexTokenCountMap: Object.fromEntries(
+        projection.map((m, i) => [i, contentLength(m)])
+      ),
+      contextUsage: {
+        contextBudget: 10_000,
+        effectiveInstructionTokens: 100,
+        remainingContextTokens: 7_000,
+      },
+      instructionTokens: 100,
+      calibrationRatio: 1,
+    };
+    const previous = createContextPressureMeter({
+      ...params,
+      sourceMessages: canonical,
+    });
+    const before = previous.measure(retained);
+    expect(tokenCounter).toHaveBeenCalledTimes(200);
+    tokenCounter.mockClear();
+    const next = createContextPressureMeter({
+      ...params,
+      sourceMessages: projection,
+    });
+    expect(next.measure(retained)).toEqual(before);
+    expect(tokenCounter).not.toHaveBeenCalled();
+
+    const changed = new HumanMessage({
+      id: retained[0].id,
+      content: 'changed projected text',
+    });
+    const candidate = [changed, ...retained.slice(1)];
+    expect(next.measure(next.trackProjection(retained, candidate))).toEqual(
+      previous.measure(previous.trackProjection(retained, candidate))
+    );
+    expect(tokenCounter.mock.calls.map(([message]) => message)).toEqual([
+      changed,
+      retained[0],
+      changed,
+    ]);
+  });
+
   it('reuses exact counts across request-scoped meters when no stored counts exist', () => {
     const retained = Array.from(
       { length: 100 },

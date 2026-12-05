@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import { tool } from '@langchain/core/tools';
-import { HumanMessage } from '@langchain/core/messages';
+import { RunnableLambda } from '@langchain/core/runnables';
 import { LangfuseOtelSpanAttributes } from '@langfuse/tracing';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
 import { CallbackManager } from '@langchain/core/callbacks/manager';
 import { getPropagatedAttributesFromContext } from '@langfuse/core';
+import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { context as otelContext, trace as otelTrace } from '@opentelemetry/api';
 import type { SpanProcessor } from '@opentelemetry/sdk-trace-base';
 import type { RunnableConfig } from '@langchain/core/runnables';
@@ -23,6 +24,7 @@ import {
   GraphEvents,
   Providers,
   TitleMethod,
+  AGENT_MODEL_CALL_RUN_NAME,
 } from '@/common';
 import { LANGFUSE_OBSERVATION_METADATA_ARTIFACT_KEY } from '@/langfuseToolOutputTracing';
 import { createLangfuseHandler, traceHostToolResults } from '@/langfuse';
@@ -587,6 +589,59 @@ describe('Langfuse per-run routing integration', () => {
 
   afterEach(() => {
     getChatModelClassSpy.mockRestore();
+  });
+
+  it('does not serialize a second growing prompt on the model wrapper', async () => {
+    const langfuse = tenantLangfuse('model-history-bytes');
+    initializeLangfuseTracing(langfuse);
+    const handler = createLangfuseHandler({ langfuse });
+    const callbacks = new CallbackManager();
+    callbacks.addHandler(handler!);
+    const root = await callbacks.handleChainStart(
+      { lc: 1, type: 'not_implemented', id: ['agent-root'] },
+      {},
+      'wrapper-test-root'
+    );
+    const wrapper = RunnableLambda.from((messages: HumanMessage[]) => [
+      new SystemMessage('effective system prompt'),
+      ...messages,
+    ])
+      .pipe(new FakeListChatModel({ responses: ['ok'] }))
+      .withConfig({ runName: AGENT_MODEL_CALL_RUN_NAME });
+    const history: HumanMessage[] = [];
+    let duplicateBytes = 0;
+    for (let step = 0; step < 24; step++) {
+      history.push(new HumanMessage(`${step}:` + 'a'.repeat(64 * 1024)));
+      duplicateBytes += Buffer.byteLength(
+        JSON.stringify(
+          history.map(({ content }) => ({ content, role: 'user' }))
+        )
+      );
+      await wrapper.invoke([...history], {
+        callbacks: root.getChild(),
+        metadata: { langgraph_node: 'agent=test' },
+      });
+    }
+    await root.handleChainEnd({});
+    const input = LangfuseOtelSpanAttributes.OBSERVATION_INPUT;
+    const modelWrappers = endedSpans.filter(
+      (span) => span.name === AGENT_MODEL_CALL_RUN_NAME
+    );
+    const generations = endedSpans.filter((span) => span.name === 'llm');
+    expect(modelWrappers).toHaveLength(24);
+    expect(generations).toHaveLength(24);
+    expect(duplicateBytes).toBeGreaterThan(18 * 1024 * 1024);
+    expect(
+      modelWrappers.reduce(
+        (bytes, span) =>
+          bytes + Buffer.byteLength(String(span.attributes[input])),
+        0
+      )
+    ).toBeLessThan(2048);
+    expect(JSON.parse(String(generations.at(-1)?.attributes[input]))).toEqual([
+      { role: 'system', content: 'effective system prompt' },
+      ...history.map(({ content }) => ({ role: 'user', content })),
+    ]);
   });
 
   it('keeps tool observations attached to the exported dispatch parent', async () => {
