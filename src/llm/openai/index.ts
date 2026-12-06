@@ -347,6 +347,48 @@ function applyManagedRequestParams<T extends object>(
   };
 }
 
+/** LangChain 1.5.8 drops scalar choices and only accepts nested function choices. */
+function preserveResponsesToolChoice(
+  params: ReturnType<OriginalChatOpenAIResponses['invocationParams']>,
+  choice: OriginalChatOpenAIResponses['ParsedCallOptions']['tool_choice']
+): ReturnType<OriginalChatOpenAIResponses['invocationParams']> {
+  if (params.tool_choice != null) return params;
+  if (choice === 'any') return { ...params, tool_choice: 'required' };
+  if (choice === 'none' || choice === 'auto' || choice === 'required') {
+    return { ...params, tool_choice: choice };
+  }
+  return params;
+}
+
+function normalizeResponsesToolChoice<
+  T extends { tool_choice?: object | string },
+>(options: T | undefined): T | undefined {
+  const choice = options?.tool_choice;
+  if (
+    options == null ||
+    choice == null ||
+    typeof choice !== 'object' ||
+    !('type' in choice) ||
+    choice.type !== 'function'
+  )
+    return options;
+  const nested = 'function' in choice ? choice.function : undefined;
+  const nestedName =
+    nested != null && typeof nested === 'object' && 'name' in nested
+      ? nested.name
+      : undefined;
+  const name =
+    'name' in choice && typeof choice.name === 'string'
+      ? choice.name
+      : nestedName;
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new Error(
+      'Invalid tool_choice: function name must be a non-empty string.'
+    );
+  }
+  return { ...options, tool_choice: { type: 'function', function: { name } } };
+}
+
 /** Deployment aliases must not determine the logical model's token parameter. */
 function preserveReasoningTokenLimit(
   params: ReturnType<OriginalChatOpenAICompletions['invocationParams']>,
@@ -2514,7 +2556,10 @@ class LibreChatOpenAIResponses extends OriginalChatOpenAIResponses {
         )
         : undefined;
     const baseParams = applyManagedRequestParams(
-      super.invocationParams(options),
+      preserveResponsesToolChoice(
+        super.invocationParams(normalizeResponsesToolChoice(options)),
+        options?.tool_choice
+      ),
       {
         promptCacheExplicit: this.promptCacheExplicit,
         safetyIdentifier: this.safetyIdentifier,
@@ -2835,10 +2880,16 @@ class LibreChatAzureOpenAIResponses extends OriginalAzureChatOpenAIResponses {
   invocationParams(
     options?: this['ParsedCallOptions']
   ): ReturnType<OriginalAzureChatOpenAIResponses['invocationParams']> {
-    const params = applyManagedRequestParams(super.invocationParams(options), {
-      promptCacheExplicit: this.promptCacheExplicit,
-      safetyIdentifier: this.safetyIdentifier,
-    });
+    const params = applyManagedRequestParams(
+      preserveResponsesToolChoice(
+        super.invocationParams(normalizeResponsesToolChoice(options)),
+        options?.tool_choice
+      ),
+      {
+        promptCacheExplicit: this.promptCacheExplicit,
+        safetyIdentifier: this.safetyIdentifier,
+      }
+    );
     if (
       shouldIncludeEncryptedReasoning(this.model, params, this.astraRulesApply)
     ) {
