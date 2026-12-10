@@ -44,7 +44,10 @@ import type {
   GraphFactoryDependencies,
   GraphFactoryRequest,
 } from '@/graphs/graphFactory';
-import type { OverflowRecoveryPlan } from '@/llm/contextOverflowRecovery';
+import type {
+  OverflowRecoveryPlan,
+  FormattingOverflow,
+} from '@/llm/contextOverflowRecovery';
 import type { GoogleGroundingMetadata } from '@/tools/search/types';
 import type { FallbackErrorContext } from '@/llm/invoke';
 import type { HandoffRouting } from './handoff';
@@ -115,6 +118,12 @@ import {
   RUN_BREAKER_SCOPE_CONFIG_KEY,
 } from '@/llm/streamLimits';
 import {
+  getBlindRecoveryBudget,
+  translateRecoveryBudget,
+  planContextOverflowRecovery,
+  planFormattingOverflowRecovery,
+} from '@/llm/contextOverflowRecovery';
+import {
   DEFAULT_SUBAGENT_DESCRIPTION,
   SubagentExecutor,
   isGraphSubagentConfig,
@@ -126,11 +135,6 @@ import {
   disposeLangfuseHandler,
   isLangfuseCallbackHandler,
 } from '@/langfuse';
-import {
-  getBlindRecoveryBudget,
-  planContextOverflowRecovery,
-  translateRecoveryBudget,
-} from '@/llm/contextOverflowRecovery';
 import {
   attemptInvoke,
   tryFallbackProviders,
@@ -247,6 +251,14 @@ const EMPTY_PREEMPT_BOUNDARY: PreemptBoundaryResult = {
 
 /** Minimum relative variance before calibrated toolSchemaTokens overrides current value. */
 const CALIBRATION_VARIANCE_THRESHOLD = 0.15;
+
+/** What the local pre-invoke measurement recorded about a payload it rejected. */
+type LocalOverflowMeasurement = {
+  contextBudget: number;
+  estimatedPromptTokens: number;
+  /** Set only for the primary payload, which the agent's own pruner packed. */
+  formatting?: FormattingOverflow;
+};
 
 function parseSubagentToolNodeStateKey(stateKey: string): string[] | undefined {
   try {
@@ -3428,6 +3440,9 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     const allowSummarization = agentContext.shouldSummarizeOverflow();
 
     agentContext.preserveOriginalToolContent(originalToolContent);
+    if (recovery.formattingReserveTokens != null) {
+      agentContext.reserveFormattingTokens(recovery.formattingReserveTokens);
+    }
     agentContext.applyContextBudgetCorrection(
       recovery.budgetTokens,
       estimatedPromptTokens
@@ -3452,6 +3467,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         observedCalibrationRatio: recovery.observedCalibrationRatio,
         detectedBy: recovery.info.source,
         attempt: agentContext.overflowRecoveryAttempts,
+        formattingReserveTokens: recovery.formattingReserveTokens,
         compaction: allowSummarization ? 'summarize' : 'compress',
       },
       { runId: this.runId, agentId },
@@ -3733,6 +3749,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           reserveRatio: agentContext.summarizationConfig?.reserveRatio,
           calibrationRatio: agentContext.calibrationRatio,
           fadingTier: agentContext.fadingTier,
+          formattingReserveTokens: agentContext.formattingReserveTokens,
           getInstructionTokens: () => agentContext.instructionTokens,
           log: (level, message, data) => {
             emitAgentLog(config, level, 'prune', message, data, {
@@ -4040,10 +4057,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
 
       const localProviderOverflowMeasurements = new WeakMap<
         object,
-        {
-          contextBudget: number;
-          estimatedPromptTokens: number;
-        }
+        LocalOverflowMeasurement
       >();
       const measureProviderPayload = contextPressure.measure;
 
@@ -4051,10 +4065,13 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         projection,
         provider,
         info,
+        primary = false,
       }: {
         projection: ReturnType<typeof measureProviderPayload>;
         provider?: t.ProviderName;
         info: string;
+        /** Measured against the primary pruner's own budget and window. */
+        primary?: boolean;
       }): ContextOverflowError => {
         const error = new ContextOverflowError(
           JSON.stringify({
@@ -4075,6 +4092,19 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
             estimatedPromptTokens:
               projection.projectedMessageTokens +
               projection.effectiveInstructionTokens,
+            formatting:
+              primary && projection.availableMessageTokens != null
+                ? {
+                  formattingTokens:
+                      projection.projectedMessageTokens -
+                      projection.availableMessageTokens +
+                      Math.min(
+                        projection.availableMessageTokens,
+                        Math.max(0, contextUsage?.remainingContextTokens ?? 0)
+                      ),
+                  availableMessageTokens: projection.availableMessageTokens,
+                }
+                : undefined,
           });
         }
         return error;
@@ -4547,6 +4577,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
           projection: finalProjection,
           provider: agentContext.provider,
           info: 'Provider message formatting exceeded the context budget and no safe synthetic-context compaction could make it fit.',
+          primary: true,
         })
         : undefined;
 
@@ -4851,12 +4882,7 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
 
         const getLocalProviderOverflowMeasurement = (
           error: unknown
-        ):
-          | {
-              contextBudget: number;
-              estimatedPromptTokens: number;
-            }
-          | undefined =>
+        ): LocalOverflowMeasurement | undefined =>
           typeof error === 'object' && error !== null
             ? localProviderOverflowMeasurements.get(error)
             : undefined;
@@ -4897,8 +4923,30 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
            * projection when one exists so unlike provider formats are never
            * compared through the primary's cheaper pre-projection estimate.
            */
-          if (agentContext.overflowRecoveryStalled(recoveryPromptEstimate)) {
+          const stalled = agentContext.overflowRecoveryStalled(
+            recoveryPromptEstimate
+          );
+          /** Headroom that freed nothing still leaves the budget correction untried. */
+          const headroomStalled =
+            stalled &&
+            agentContext.formattingReserveTokens > 0 &&
+            !agentContext.contextBudgetCorrected;
+          if (stalled && !headroomStalled) {
             return null;
+          }
+          const formatting =
+            fallbackContext == null ? localMeasurement?.formatting : undefined;
+          const formattingRecovery =
+            !stalled && formatting != null && agentContext.tokenCounter != null
+              ? planFormattingOverflowRecovery({
+                provider: agentContext.provider,
+                formatting,
+                reserveTokens: agentContext.formattingReserveTokens,
+                attemptsSoFar: agentContext.overflowRecoveryAttempts,
+              })
+              : null;
+          if (formattingRecovery != null) {
+            return formattingRecovery;
           }
           const recovery = planContextOverflowRecovery({
             error,
