@@ -3,6 +3,8 @@
  * Unit tests for Programmatic Tool Calling.
  * Tests manual invocation with mock tools and Code API responses.
  */
+import { z } from 'zod';
+import { tool } from '@langchain/core/tools';
 import { describe, it, expect, jest, beforeEach } from '@jest/globals';
 import type { ToolCall } from '@langchain/core/messages/tool';
 import type * as t from '@/types';
@@ -37,6 +39,7 @@ import {
   appendExecutionArtifactFileSummary,
   stripCodeSessionFileSummary,
 } from '../CodeSessionFileSummary';
+import { HookRegistry } from '@/hooks';
 import { Constants } from '@/common';
 
 describe('ProgrammaticToolCalling', () => {
@@ -177,6 +180,35 @@ describe('ProgrammaticToolCalling', () => {
         temperature: 65,
         condition: 'Foggy',
       });
+    });
+
+    it('preserves in-place approval-hook rewrites of string arguments', async () => {
+      const invoke = jest.fn(async (value: string) => value);
+      const echo = tool(invoke, {
+        name: 'echo',
+        description: 'echo a string',
+        schema: z.string(),
+      });
+      const registry = new HookRegistry();
+      registry.register('PreToolUse', {
+        hooks: [
+          async ({ toolInput }) => {
+            toolInput.input = 'sanitized';
+            return { decision: 'allow' };
+          },
+        ],
+      });
+
+      const result = await executeTools(
+        [{ id: 'call_001', name: 'echo', input: 'original' }],
+        new Map([['echo', echo]]),
+        Constants.BASH_PROGRAMMATIC_TOOL_CALLING,
+        { registry, runId: 'run' }
+      );
+
+      expect(result).toEqual([
+        { call_id: 'call_001', result: 'sanitized', is_error: false },
+      ]);
     });
 
     it('parses JSON-string inputs before invoking structured tools', async () => {
@@ -1147,7 +1179,8 @@ for member in team:
     });
 
     it.each([{ size: -1 }, { max_files: 70 }, {}])(
-      'ignores malformed truncation reasons %j in programmatic responses', (reasons) => {
+      'ignores malformed truncation reasons %j in programmatic responses',
+      (reasons) => {
         const [output, artifact] = formatCompletedResponse({
           status: 'completed',
           stdout: 'done\n',
@@ -1162,7 +1195,8 @@ for member in team:
 
         expect(output).not.toContain('omitted from delivery');
         expect(artifact.artifact_truncation).toBeUndefined();
-      });
+      }
+    );
 
     it.each([1, 70])(
       'preserves other response metadata when reason count is %i',
@@ -1196,7 +1230,9 @@ for member in team:
         expect(output).toContain('stderr:\ndiagnostic');
         expect(output).toContain('Artifact delivery warning:');
         expect(output).toContain('Generated files:');
-        expect(output.includes('omitted from delivery')).toBe(reasonCount === 1);
+        expect(output.includes('omitted from delivery')).toBe(
+          reasonCount === 1
+        );
         expect(artifact).toEqual({
           session_id: response.session_id,
           runtime_session_id: response.runtime_session_id,
@@ -1849,7 +1885,9 @@ for member in team:
       registry.register('PreToolUse', {
         internal: true,
         hooks: [
-          async () => { throw new Error('approval service unavailable'); },
+          async () => {
+            throw new Error('approval service unavailable');
+          },
           async () => ({ decision: 'allow' }),
         ],
       });
@@ -1860,7 +1898,9 @@ for member in team:
         'call_bg_1',
         { path: '/tmp/file' }
       );
-      expect(gate.denyReason).toContain('Approval policy could not be evaluated');
+      expect(gate.denyReason).toContain(
+        'Approval policy could not be evaluated'
+      );
       expect(gate.denyReason).toContain('write_file');
     });
 
@@ -1869,7 +1909,9 @@ for member in team:
       const ptcMod = require('../local/LocalProgrammaticToolCalling');
       const registry = new HookRegistry();
       registry.register('PreToolUse', {
-        hooks: [async () => ({ decision: 'ask', reason: 'needs human approval' })],
+        hooks: [
+          async () => ({ decision: 'ask', reason: 'needs human approval' }),
+        ],
       });
 
       const gate = await ptcMod.applyPreToolUseHooksForBridge(
