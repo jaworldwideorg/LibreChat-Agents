@@ -1072,7 +1072,9 @@ async function dispatchEagerToolCompletions(args: {
       output = formatToolErrorContent(
         result.errorMessage,
         maxToolResultChars,
-        graph.config?.signal
+        graph.config?.signal,
+        undefined,
+        result.errorKind
       );
     } else if (typeof result.content === 'string') {
       output = truncateToolResultContent(result.content, maxToolResultChars);

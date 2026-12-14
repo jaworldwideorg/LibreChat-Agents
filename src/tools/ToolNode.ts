@@ -144,11 +144,14 @@ import {
   resolveLocalToolRegistry,
   resolveLocalExecutionTools,
 } from '@/tools/local';
+import {
+  getToolErrorKind,
+  formatToolErrorContent,
+} from '@/tools/toolErrorContent';
 import { isAnthropicServerToolResultType } from '@/messages/anthropicServerTools';
 import { stripCodeSessionFileSummary } from '@/tools/CodeSessionFileSummary';
 import { Constants, GraphEvents, CODE_EXECUTION_TOOLS } from '@/common';
 import { ProviderTextProtectionError } from '@/protection/providerText';
-import { formatToolErrorContent } from '@/tools/toolErrorContent';
 import { PreparedSubagentError } from '@/tools/preparedSubagents';
 import { attachRunStepResumeState } from '@/tools/runStepResume';
 import { isBackgroundDenyMode } from '@/types/hitl';
@@ -2407,7 +2410,8 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         e.message,
         this.maxToolResultChars,
         config.signal,
-        e
+        e,
+        getToolErrorKind(thrown)
       );
       return new ToolMessage({
         status: 'error',
@@ -5018,7 +5022,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
           contentString = formatToolErrorContent(
             result.errorMessage,
             this.maxToolResultChars,
-            config.signal
+            config.signal,
+            undefined,
+            result.errorKind
           );
           /** Error results are never registered under a reference key. */
           toolMessage = new ToolMessage({
@@ -5554,7 +5560,9 @@ export class ToolNode<T = any> extends RunnableCallable<T, T> {
         ? formatToolErrorContent(
           result.errorMessage,
           this.maxToolResultChars,
-          config.signal
+          config.signal,
+          undefined,
+          result.errorKind
         )
         : serializeToolOutputWithinLimits(
           result.content,

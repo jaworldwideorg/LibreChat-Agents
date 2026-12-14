@@ -3078,6 +3078,55 @@ describe('ChatModelStreamHandler eager event tool execution', () => {
     expect(output).not.toContain('Please fix your mistakes');
   });
 
+  it('emits an eager environment failure without blaming the call', async () => {
+    const graph = createGraph();
+    const completedEvents: Array<{ result: t.ToolEndEvent }> = [];
+    jest
+      .spyOn(events, 'safeDispatchCustomEvent')
+      .mockImplementation(async (event, data): Promise<void> => {
+        if (event === GraphEvents.ON_RUN_STEP_COMPLETED) {
+          completedEvents.push(data as { result: t.ToolEndEvent });
+          return;
+        }
+        if (event !== GraphEvents.ON_TOOL_EXECUTE) {
+          return;
+        }
+        (data as t.ToolExecuteBatchRequest).resolve([
+          {
+            toolCallId: 'call_weather',
+            status: 'error',
+            content: '',
+            errorMessage: 'The code environment is offline.',
+            errorKind: 'environment',
+          },
+        ]);
+      });
+
+    const handler = new ChatModelStreamHandler();
+    const metadata = { langgraph_node: 'agent' };
+    for (const [index, chunk] of [
+      { id: 'call_weather', name: 'weather', args: '{"city":"NYC"}' },
+      { id: 'call_stock', name: 'stock', args: '{"ticker":"C' },
+    ].entries()) {
+      await handler.handle(
+        GraphEvents.CHAT_MODEL_STREAM,
+        {
+          chunk: {
+            content: '',
+            tool_call_chunks: [{ ...chunk, index }],
+          } as unknown as t.StreamChunk,
+        },
+        metadata,
+        graph
+      );
+    }
+    await graph.eagerEventToolExecutions.get('call_weather')?.promise;
+
+    expect(completedEvents[0]?.result.tool_call?.output).toBe(
+      'Error: The code environment is offline.'
+    );
+  });
+
   it('serializes bigint output before eager completion dispatch', async () => {
     const graph = createGraph();
     const completedEvents: Array<{ result: t.ToolEndEvent }> = [];
