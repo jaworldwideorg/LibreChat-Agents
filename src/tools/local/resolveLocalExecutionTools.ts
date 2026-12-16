@@ -200,6 +200,13 @@ function bindableToolName(tool: unknown): string | undefined {
   return typeof toolSpec?.name === 'string' ? toolSpec.name : undefined;
 }
 
+/** Every function name a bindable tool offers; a Google tool object can group several. */
+export function bindableToolNames(tool: unknown): string[] {
+  return (functionDeclarationsOf(tool) ?? [tool])
+    .map(bindableToolName)
+    .filter((name) => name != null);
+}
+
 /** The `functionDeclarations` of a Google tool object, if it is one. */
 function functionDeclarationsOf(tool: unknown): unknown[] | undefined {
   if (tool == null || typeof tool !== 'object') return undefined;

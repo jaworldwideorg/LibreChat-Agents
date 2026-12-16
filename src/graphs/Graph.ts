@@ -3223,6 +3223,12 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
         toolRegistry: agentContext?.toolRegistry,
         getDiscoveredToolNames: (): readonly string[] =>
           agentContext?.getDiscoveredTools() ?? [],
+        ...(agentContext != null && {
+          openToolAdditions: (): ((definitions: readonly t.LCTool[]) => void) =>
+            agentContext.openToolAdditions(),
+          getToolAdditions: (): ReadonlyMap<string, t.LCTool> =>
+            agentContext.getToolAdditions(),
+        }),
         hookRegistry: this.hookRegistry,
         humanInTheLoop: this.humanInTheLoop,
         eagerEventToolExecution: this.eagerEventToolExecution,
@@ -3490,17 +3496,24 @@ export class StandardGraph extends Graph<t.BaseGraphState, t.GraphNode> {
     provider: t.ProviderName = agentContext.provider,
     clientOptions: t.ClientOptions | undefined = agentContext.clientOptions
   ): t.GraphTools | undefined {
-    const tools = resolveLocalToolsForBinding({
-      tools: agentContext.getToolsForBinding(),
-      toolExecution: this.toolExecution,
-      toolRegistry: agentContext.toolRegistry,
-      discoveredToolNames: new Set(agentContext.getDiscoveredTools()),
-    });
+    const tools = agentContext.orderToolAdditionsLast(
+      resolveLocalToolsForBinding({
+        tools: agentContext.getToolsForBinding(),
+        toolExecution: this.toolExecution,
+        toolRegistry: agentContext.toolRegistry,
+        discoveredToolNames: new Set(agentContext.getDiscoveredTools()),
+      })
+    );
+    const isDeferred = makeIsDeferred(
+      agentContext.getEffectiveToolDefinitions()
+    );
+    const additions = agentContext.getToolAdditions();
     return prepareToolsForPromptCache({
       provider,
       clientOptions,
       tools,
-      isDeferred: makeIsDeferred(agentContext.getEffectiveToolDefinitions()),
+      /** Tools added mid-run stay behind the cache marker, like discovered deferred ones. */
+      isDeferred: (name) => additions.has(name) || isDeferred(name),
     });
   }
 

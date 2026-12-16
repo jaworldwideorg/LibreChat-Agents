@@ -1660,6 +1660,133 @@ describe('AgentContext', () => {
     });
   });
 
+  describe('addToolDefinitions', () => {
+    const definition = (name: string): t.LCTool => ({
+      name,
+      description: `Runs ${name}.`,
+    });
+    const boundNames = (ctx: AgentContext): string[] =>
+      (ctx.getToolsForBinding() as t.GenericTool[]).map(({ name }) => name);
+
+    it('counts an added tool in the budget of the next call', async () => {
+      const ctx = createBasicContext({
+        agentConfig: { toolDefinitions: [definition('configured')] },
+        tokenCounter: () => 10,
+      });
+      await ctx.tokenCalculationPromise;
+      const before = ctx.toolSchemaTokens;
+
+      ctx.addToolDefinitions([definition('extra')]);
+      await ctx.tokenCalculationPromise;
+
+      expect(ctx.toolSchemaTokens).toBe(before * 2);
+      expect(Object.keys(ctx.toolTokenCounts ?? {})).toEqual([
+        'configured',
+        'extra',
+      ]);
+    });
+
+    it('leaves the host registry alone and returns to it on reset', () => {
+      const toolRegistry: t.LCToolRegistry = new Map([
+        ['configured', definition('configured')],
+      ]);
+      const toolDefinitions = [definition('configured')];
+      const ctx = createBasicContext({
+        agentConfig: { toolDefinitions, toolRegistry },
+      });
+      ctx.addToolDefinitions([definition('first')]);
+      ctx.addToolDefinitions([definition('second')]);
+
+      expect([...ctx.toolRegistry!.keys()]).toEqual([
+        'configured',
+        'first',
+        'second',
+      ]);
+      expect([...toolRegistry.keys()]).toEqual(['configured']);
+      expect(toolDefinitions).toHaveLength(1);
+
+      ctx.reset();
+      expect(ctx.toolRegistry).toBe(toolRegistry);
+      expect(ctx.getToolAdditions().size).toBe(0);
+      expect(boundNames(ctx)).toEqual(['configured']);
+    });
+
+    it('accepts a tool the host registered before returning it', () => {
+      const toolRegistry: t.LCToolRegistry = new Map();
+      const ctx = createBasicContext({
+        agentConfig: {
+          toolDefinitions: [definition('configured')],
+          toolRegistry,
+        },
+      });
+      ctx.addToolDefinitions([definition('first')]);
+      toolRegistry.set('extra', {
+        ...definition('extra'),
+        defer_loading: true,
+      });
+      ctx.addToolDefinitions([definition('extra')]);
+
+      expect(boundNames(ctx)).toEqual(['configured', 'first']);
+      ctx.markToolsAsDiscovered(['extra']);
+      expect(boundNames(ctx)).toEqual(['configured', 'first', 'extra']);
+    });
+
+    it('skips names taken by in-process tools', () => {
+      const ctx = createBasicContext({
+        agentConfig: {
+          toolDefinitions: [definition('configured')],
+          tools: [createMockTool('instance')],
+        },
+        toolExecution: { engine: 'local' },
+      });
+      ctx.graphTools = [createMockTool('lc_transfer_to_peer')];
+      ctx.addToolDefinitions(
+        ['instance', 'lc_transfer_to_peer', 'read_file', 'extra'].map(
+          definition
+        )
+      );
+
+      expect([...ctx.getToolAdditions().keys()]).toEqual(['extra']);
+    });
+
+    it.each<[string, unknown]>([
+      ['OpenAI', { type: 'function', function: { name: 'taken' } }],
+      ['Bedrock', { toolSpec: { name: 'taken' } }],
+      [
+        'Google',
+        { functionDeclarations: [{ name: 'other' }, { name: 'taken' }] },
+      ],
+    ])('skips names taken by a tool in the %s shape', (_shape, tool) => {
+      const ctx = createBasicContext({
+        agentConfig: {
+          toolDefinitions: [definition('configured')],
+          tools: [tool] as t.GraphTools,
+        },
+      });
+      ctx.addToolDefinitions(['taken', 'extra'].map(definition));
+
+      expect([...ctx.getToolAdditions().keys()]).toEqual(['extra']);
+    });
+
+    it('does nothing for an agent that is not event-driven', () => {
+      const ctx = createBasicContext({
+        agentConfig: { tools: [createMockTool('instance')] },
+      });
+      ctx.addToolDefinitions([definition('extra')]);
+
+      expect(ctx.toolDefinitions).toBeUndefined();
+      expect(boundNames(ctx)).toEqual(['instance']);
+    });
+
+    it('returns the same list when nothing was added', () => {
+      const ctx = createBasicContext({
+        agentConfig: { toolDefinitions: [definition('configured')] },
+      });
+      const tools = ctx.getToolsForBinding();
+      expect(ctx.orderToolAdditionsLast(tools)).toBe(tools);
+    });
+  });
+
   describe('markToolsAsDiscovered', () => {
     it('returns true when new tools are discovered', () => {
       const ctx = createBasicContext();

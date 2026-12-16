@@ -44,6 +44,14 @@ import {
   resolveCallerCapabilityProjection,
 } from '@/tools/CallerCapabilities';
 import {
+  bindableToolNames,
+  isProgrammaticRunnerAutoBound,
+  isProgrammaticRunnerResolvedDirectly,
+  filterToolsByLocalAllowlist,
+  resolveLocalImplementationNames,
+  resolveLocalToolRegistry,
+} from '@/tools/local/resolveLocalExecutionTools';
+import {
   DEFAULT_RESERVE_RATIO,
   ORIGINAL_CONTENT_MAX_CHARS,
   clampCalibrationRatio,
@@ -53,13 +61,6 @@ import {
   isSyntheticProviderContextMessage,
   syncBudgetDerivedFields,
 } from '@/messages';
-import {
-  isProgrammaticRunnerAutoBound,
-  isProgrammaticRunnerResolvedDirectly,
-  filterToolsByLocalAllowlist,
-  resolveLocalImplementationNames,
-  resolveLocalToolRegistry,
-} from '@/tools/local/resolveLocalExecutionTools';
 import {
   ANTHROPIC_TOOL_TOKEN_MULTIPLIER,
   DEFAULT_TOOL_TOKEN_MULTIPLIER,
@@ -588,6 +589,13 @@ export class AgentContext {
   toolDefinitions?: t.LCTool[];
   /** Set of tool names discovered via tool search (to be loaded) */
   discoveredToolNames: Set<string> = new Set();
+  /** Definitions added by tool results during this run, in the order they arrived. */
+  private toolAdditions = new Map<string, t.LCTool>();
+  /** The agent's own definitions and registry, restored when a new run starts. */
+  private configuredTools?: Pick<
+    AgentContext,
+    'toolDefinitions' | 'toolRegistry'
+  >;
   /** Original AgentInputs used to create this context — used for self-spawn subagent resolution. */
   _sourceInputs?: t.AgentInputs;
   /** Subagent configurations for hierarchical delegation. */
@@ -809,10 +817,7 @@ export class AgentContext {
       toolExecution,
     });
     this.toolExecution = toolExecution;
-    this.toolDefinitions = filterToolsByLocalAllowlist(
-      toolDefinitions as t.GraphTools | undefined,
-      toolExecution
-    ) as t.LCTool[] | undefined;
+    this.toolDefinitions = this.filterAllowedDefinitions(toolDefinitions);
     this.instructions = instructions;
     this.additionalInstructions = additionalInstructions;
     this.conversationInstructions = conversationInstructions;
@@ -844,6 +849,16 @@ export class AgentContext {
         this.discoveredToolNames.add(toolName);
       }
     }
+  }
+
+  /** Applies the run's local tool allowlist to schema-only definitions. */
+  private filterAllowedDefinitions(
+    definitions: t.LCTool[] | undefined
+  ): t.LCTool[] | undefined {
+    return filterToolsByLocalAllowlist(
+      definitions as t.GraphTools | undefined,
+      this.toolExecution
+    ) as t.LCTool[] | undefined;
   }
 
   /** Builds the caller boundary and schemas for programmatic-only tools. */
@@ -1838,6 +1853,7 @@ export class AgentContext {
     this.reasoningTransitionCount = 0;
     this.currentTokenType = ContentTypes.TEXT;
     this.discoveredToolNames.clear();
+    this.clearToolAdditions();
     this.handoffContext = undefined;
     if (options?.preserveOriginalToolContent !== true) {
       this.pendingOriginalToolContent = undefined;
@@ -2896,17 +2912,124 @@ export class AgentContext {
       }
     }
     if (hasNewDiscoveries) {
-      this.systemRunnableStale = true;
-      /** Refresh schema token accounting so the next call's budget and
-       *  per-tool breakdown include the newly discovered tools; awaited
-       *  via tokenCalculationPromise before the next model call */
-      if (this.tokenCounter) {
-        this.tokenCalculationPromise = this.calculateInstructionTokens(
-          this.tokenCounter
-        );
-      }
+      this.refreshToolBinding();
     }
     return hasNewDiscoveries;
+  }
+
+  /**
+   * Recounts tool schemas after the bound set changed, so the next call's budget and per-tool
+   * breakdown include the new tools. The next model call awaits `tokenCalculationPromise`.
+   */
+  private refreshToolBinding(): void {
+    this.systemRunnableStale = true;
+    if (this.tokenCounter) {
+      this.tokenCalculationPromise = this.calculateInstructionTokens(
+        this.tokenCounter
+      );
+    }
+  }
+
+  /**
+   * Adds definitions a tool result returned. They take effect at this agent's next model call
+   * and last until the run ends. Only event-driven agents accept them. A name the agent
+   * already uses is skipped, so nothing it was configured with can be replaced.
+   */
+  addToolDefinitions(definitions: readonly t.LCTool[]): void {
+    const current = this.toolDefinitions;
+    if (current == null || current.length === 0 || definitions.length === 0) {
+      return;
+    }
+    const taken = this.getUsedToolNames(current);
+    const added: t.LCTool[] = [];
+    for (const definition of this.filterAllowedDefinitions([...definitions]) ??
+      []) {
+      if (taken.has(definition.name)) continue;
+      taken.add(definition.name);
+      added.push(definition);
+    }
+    if (added.length === 0) {
+      return;
+    }
+    this.configuredTools ??= {
+      toolDefinitions: current,
+      toolRegistry: this.toolRegistry,
+    };
+    for (const definition of added) {
+      this.toolAdditions.set(definition.name, definition);
+    }
+    /** Rebuilt from the host's registry, whose entries keep their caller and defer policy. */
+    const registry: t.LCToolRegistry = new Map(
+      this.configuredTools.toolRegistry
+    );
+    for (const [name, definition] of this.toolAdditions) {
+      if (!registry.has(name)) registry.set(name, definition);
+    }
+    this.toolDefinitions = [...current, ...added];
+    this.toolRegistry = registry;
+    this.refreshToolBinding();
+  }
+
+  /**
+   * Takes what a batch of tool calls adds to the run it was started in. A host may answer
+   * after that run has failed and the next one began; such a late answer adds nothing.
+   */
+  openToolAdditions(): (definitions: readonly t.LCTool[]) => void {
+    const run = this.toolAdditions;
+    return (definitions) => {
+      if (this.toolAdditions === run) this.addToolDefinitions(definitions);
+    };
+  }
+
+  /** Definitions added during this run, by name. */
+  getToolAdditions(): ReadonlyMap<string, t.LCTool> {
+    return this.toolAdditions;
+  }
+
+  private clearToolAdditions(): void {
+    this.toolAdditions = new Map();
+    if (this.configuredTools == null) return;
+    this.toolDefinitions = this.configuredTools.toolDefinitions;
+    this.toolRegistry = this.configuredTools.toolRegistry;
+    this.configuredTools = undefined;
+  }
+
+  /** Every name already bound to, or run in process for, this agent. */
+  private getUsedToolNames(definitions: readonly t.LCTool[]): Set<string> {
+    const names = new Set(definitions.map(({ name }) => name));
+    for (const tools of [this.graphTools, this.tools]) {
+      for (const name of (tools ?? []).flatMap(bindableToolNames)) {
+        names.add(name);
+      }
+    }
+    for (const name of resolveLocalImplementationNames(
+      names,
+      this.toolExecution
+    )) {
+      names.add(name);
+    }
+    return names;
+  }
+
+  /**
+   * Moves tools added during the run behind every other bound tool, so the list the provider
+   * has already seen stays an exact prefix of the new one.
+   */
+  orderToolAdditionsLast(
+    tools: t.GraphTools | undefined
+  ): t.GraphTools | undefined {
+    if (tools == null || this.toolAdditions.size === 0) {
+      return tools;
+    }
+    const isAddition = (tool: t.GraphTools[number]): boolean =>
+      'name' in tool &&
+      typeof tool.name === 'string' &&
+      this.toolAdditions.has(tool.name);
+    const bound: t.GraphTools[number][] = tools;
+    return [
+      ...bound.filter((tool) => !isAddition(tool)),
+      ...bound.filter(isAddition),
+    ] as t.GraphTools;
   }
 
   /**

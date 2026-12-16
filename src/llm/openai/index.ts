@@ -630,9 +630,11 @@ export function addResponseCacheBreakpoints(
 }
 
 /**
- * GPT-6 Astra, matched on the model id rather than a `gpt-6` family cutoff.
+ * GPT-6, 6.2 and 6.3 Astra, matched on the model id rather than a `gpt-6`
+ * family cutoff.
  *
- * OpenAI documents these constraints for Astra specifically, and every gate
+ * OpenAI documents these constraints for each of these releases (6.3 by way of
+ * its migration guide, which keeps the 6.2 API settings), and every gate
  * keyed off this helper *removes* capability — it forces the Responses API,
  * drops sampling parameters, and lowers reasoning effort. A false positive
  * therefore silently degrades a sibling model that never needed it, so the
@@ -646,10 +648,11 @@ export function addResponseCacheBreakpoints(
  * `low` there would silently turn reasoning off into reasoning on, and forcing
  * the Responses API would change the endpoint shape a proxy may not serve. Bare
  * ids reach the first-party OpenAI and Azure surfaces these rules describe.
- * @see https://developers.openai.com/api/docs/models/gpt-6-astra
- * @see https://developers.openai.com/api/docs/guides/latest-model
+ * @see https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra
+ * @see https://developers.openai.com/api/docs/guides/latest-model/gpt-6.2-astra
+ * @see https://developers.openai.com/api/docs/guides/latest-model/gpt-6.3-astra
  */
-const GPT_6_ASTRA_PATTERN = /^gpt-6-astra(?:-|$)/i;
+const GPT_6_ASTRA_PATTERN = /^gpt-6(?:\.[23])?-astra(?:-|$)/i;
 
 /** @internal */
 export function isGpt6AstraModel(model?: string): boolean {
