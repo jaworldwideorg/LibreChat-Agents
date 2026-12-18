@@ -1,6 +1,6 @@
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
-import { mkdtemp, rm } from 'fs/promises';
+import { mkdtemp, rm, symlink } from 'fs/promises';
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import type {
   HookCallback,
@@ -49,10 +49,7 @@ describe('createWorkspacePolicyHook', () => {
 
   it('allows in-workspace relative paths', async () => {
     const hook = createWorkspacePolicyHook({ root: workspace });
-    const out = await call(
-      hook,
-      makeInput('read_file', { path: 'src/x.ts' })
-    );
+    const out = await call(hook, makeInput('read_file', { path: 'src/x.ts' }));
     expect(out.decision).toBe('allow');
   });
 
@@ -226,12 +223,19 @@ describe('createWorkspacePolicyHook', () => {
         root: workspace,
         outsideRead: 'deny',
       });
-      const out = await call(
-        hook,
-        makeInput('read_file', { path: 'escape' })
-      );
+      const out = await call(hook, makeInput('read_file', { path: 'escape' }));
       expect(out.decision).toBe('deny');
       expect(out.reason).toContain('escape');
+    });
+
+    it('applies the outside-write policy to a dangling symlink', async () => {
+      await symlink(join(extra, 'new.txt'), join(workspace, 'escape'));
+      const hook = createWorkspacePolicyHook({
+        root: workspace,
+        outsideWrite: 'deny',
+      });
+      const out = await call(hook, makeInput('write_file', { path: 'escape' }));
+      expect(out.decision).toBe('deny');
     });
 
     it('still allows a lexically-outside path that realpaths back inside (alternate mount via symlink)', async () => {

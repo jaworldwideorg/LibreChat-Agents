@@ -178,10 +178,7 @@ describe('local execution tools', () => {
   it('preserves host caller restrictions for synthesized coding tools', () => {
     const registry = resolveLocalToolRegistry({
       toolRegistry: new Map([
-        [
-          'write_file',
-          { name: 'write_file', allowed_callers: ['direct'] },
-        ],
+        ['write_file', { name: 'write_file', allowed_callers: ['direct'] }],
       ]),
       toolExecution: { engine: 'local' },
     });
@@ -464,6 +461,29 @@ describe('local read tool guards', () => {
     const readTool = bundle.tools.find((t_) => t_.name === Constants.READ_FILE);
     const result = await readTool!.invoke({ path: 'big.txt' });
     expect(String(result)).toContain('exceeds the 1024-byte read cap');
+  });
+
+  it('does not create a file through a dangling workspace symlink', async () => {
+    const cwd = await createTempDir();
+    const outside = await createTempDir();
+    const target = join(outside, 'new.txt');
+    await symlink(target, join(cwd, 'escape'));
+    const bundle = createLocalCodingToolBundle({ cwd });
+    const writeTool = bundle.tools.find(
+      (tool) => tool.name === Constants.WRITE_FILE
+    );
+
+    await expect(
+      writeTool!.invoke({ path: 'escape', content: 'outside' })
+    ).rejects.toThrow(/symlink escape/);
+    await expect(fsReadFile(target, 'utf8')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+
+    await writeTool!.invoke({ path: 'nested/new.txt', content: 'inside' });
+    await expect(fsReadFile(join(cwd, 'nested/new.txt'), 'utf8')).resolves.toBe(
+      'inside'
+    );
   });
 
   it('rejects symlink escapes', async () => {
